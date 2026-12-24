@@ -170,7 +170,7 @@ class GifEngineService : Service() {
                     val filePath = mediaUrl.removePrefix("file://")
                     val localFile = java.io.File(filePath)
                     if (localFile.exists() && localFile.length() >= 32) {
-                        val mime = fetchCache.sniffMime(localFile) ?: "image/gif"
+                        val mime = FetchCache.sniffMime(localFile) ?: "image/gif"
                         val pfd = ParcelFileDescriptor.open(localFile, ParcelFileDescriptor.MODE_READ_ONLY)
                         callback.onFetched(requestId, pfd, mime, item.width, item.height)
                         return@launchRequest
@@ -180,14 +180,11 @@ class GifEngineService : Service() {
                     }
                 }
 
-                if (fetchCache.hasLowStorage()) {
-                    callback.onError(requestId, Contract.ERR_OTHER, "Storage low (< 50MB free)")
-                    return@launchRequest
-                }
-
                 val result = fetchCache.getOrFetch(item.id, mediaUrl)
                 if (result != null) {
                     callback.onFetched(requestId, result.pfd, result.mimeType, item.width, item.height)
+                } else if (fetchCache.hasLowStorage()) {
+                    callback.onError(requestId, Contract.ERR_OTHER, "Storage low (< 50MB free)")
                 } else {
                     callback.onError(requestId, Contract.ERR_NETWORK, "Failed to download media")
                 }
@@ -241,6 +238,7 @@ class GifEngineService : Service() {
         val job = serviceScope.launch {
             try {
                 val completed = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                    credentials.awaitWarm()
                     block()
                     true
                 }

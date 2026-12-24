@@ -12,7 +12,7 @@ class ThumbRegistry(context: Context) : SQLiteOpenHelper(context, "thumbs.db", n
     companion object {
         const val AUTHORITY = "com.leanbitlab.leantype.gif.thumbs"
         private const val TABLE_NAME = "thumbs"
-        private const val MAX_ROWS = 150
+        private const val MAX_ROWS = 2000
         private const val MAX_BYTES = 20 * 1024 * 1024L // 20 MB
         private const val PIN_DURATION_MS = 2 * 60 * 1000L // 2 minutes
     }
@@ -84,7 +84,8 @@ class ThumbRegistry(context: Context) : SQLiteOpenHelper(context, "thumbs.db", n
     fun trimIfNeeded() {
         val db = writableDatabase
         val files = thumbDir.listFiles() ?: emptyArray()
-        var totalBytes = files.sumOf { it.length() }
+        val sizes = files.associate { it.name to it.length() }
+        var totalBytes = sizes.values.sum()
 
         val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_NAME", null)
         var count = 0
@@ -99,14 +100,14 @@ class ThumbRegistry(context: Context) : SQLiteOpenHelper(context, "thumbs.db", n
                 null
             )
             while (queryCursor.moveToNext()) {
-                if (count <= MAX_ROWS && totalBytes <= MAX_BYTES) break
+                val tooManyRows = count > MAX_ROWS
+                if (!tooManyRows && totalBytes <= MAX_BYTES) break
                 val name = queryCursor.getString(0)
-                if (!isPinned(name)) {
-                    val file = getFile(name)
-                    val len = if (file.exists()) file.length() else 0L
-                    if (file.exists() && file.delete()) {
-                        totalBytes -= len
-                    }
+                val size = sizes[name]
+                if (isPinned(name) || (size == null && !tooManyRows)) continue
+                if (size != null && getFile(name).delete()) totalBytes -= size
+                // the row outlives the file, so a preview in Recent can be downloaded again
+                if (tooManyRows) {
                     db.delete(TABLE_NAME, "name = ?", arrayOf(name))
                     count--
                 }
@@ -123,7 +124,6 @@ class ThumbRegistry(context: Context) : SQLiteOpenHelper(context, "thumbs.db", n
                     val len = f.length()
                     if (f.delete()) {
                         totalBytes -= len
-                        db.delete(TABLE_NAME, "name = ?", arrayOf(f.name))
                     }
                 }
             }

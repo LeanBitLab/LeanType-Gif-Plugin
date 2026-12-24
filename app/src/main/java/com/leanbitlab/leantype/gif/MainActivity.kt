@@ -93,9 +93,10 @@ class MainActivity : AppCompatActivity() {
     private val pickFilesLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNullOrEmpty()) return@registerForActivityResult
         val targetKind = pendingImportKind
+        val targetPack = pendingImportPack
         scope.launch {
             val imported = withContext(Dispatchers.IO) {
-                LocalMediaManager.importFiles(applicationContext, uris, targetKind, pendingImportPack)
+                LocalMediaManager.importFiles(applicationContext, uris, targetKind, targetPack)
             }
             Toast.makeText(this@MainActivity, "Imported $imported media files", Toast.LENGTH_SHORT).show()
             refreshData()
@@ -118,6 +119,9 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         openKind = savedInstanceState?.getInt(STATE_KIND, -1)?.takeIf { it >= 0 }
         openPack = savedInstanceState?.getString(STATE_PACK)
+        pendingImportKind = savedInstanceState?.getInt(STATE_IMPORT_KIND, -1)?.takeIf { it >= 0 }
+        pendingImportPack = savedInstanceState?.getString(STATE_IMPORT_PACK)
+        savedInstanceState?.getStringArrayList(STATE_SELECTED)?.let { selected.addAll(it) }
         setContentView(R.layout.activity_main)
 
         // Ensure status bar and navigation bar match Material 3 surface in both light and dark themes
@@ -205,6 +209,10 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_KIND, openKind ?: -1)
         outState.putString(STATE_PACK, openPack)
+        outState.putInt(STATE_IMPORT_KIND, pendingImportKind ?: -1)
+        outState.putString(STATE_IMPORT_PACK, pendingImportPack)
+        // thousands of paths would be too large for the saved state
+        if (selected.size <= 1000) outState.putStringArrayList(STATE_SELECTED, ArrayList(selected))
     }
 
     override fun onDestroy() {
@@ -257,8 +265,6 @@ class MainActivity : AppCompatActivity() {
         // Prevent re-importing the same share intent on configuration changes
         intent.action = null
 
-        if (uris.isEmpty()) return
-
         scope.launch {
             val imported = withContext(Dispatchers.IO) {
                 var total = 0
@@ -276,10 +282,8 @@ class MainActivity : AppCompatActivity() {
                 total
             }
 
-            if (imported > 0) {
-                Toast.makeText(this@MainActivity, "Imported $imported items", Toast.LENGTH_SHORT).show()
-                refreshData()
-            }
+            Toast.makeText(this@MainActivity, "Imported $imported items", Toast.LENGTH_SHORT).show()
+            refreshData()
         }
     }
 
@@ -1035,6 +1039,9 @@ class MainActivity : AppCompatActivity() {
         private val SELECTION_PAYLOAD = Any()
         private const val STATE_KIND = "open_kind"
         private const val STATE_PACK = "open_pack"
+        private const val STATE_IMPORT_KIND = "import_kind"
+        private const val STATE_IMPORT_PACK = "import_pack"
+        private const val STATE_SELECTED = "selected"
         private const val PREFS_NAME = "settings"
         private const val PREF_AUTOPLAY = "autoplay_previews"
         /** Longest side, in px, animated tiles are decoded at; far below the source size to keep decoding cheap. */

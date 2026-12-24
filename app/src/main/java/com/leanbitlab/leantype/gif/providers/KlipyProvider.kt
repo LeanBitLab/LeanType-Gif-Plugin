@@ -6,6 +6,7 @@ import com.leanbitlab.leantype.gif.ProviderInfo
 import com.leanbitlab.leantype.gif.net.Downloader
 import com.leanbitlab.leantype.gif.storage.CredentialStore
 import com.leanbitlab.leantype.gif.storage.ThumbRegistry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -77,6 +78,7 @@ class KlipyProvider(
     }
 
     private suspend fun executeRequest(httpUrl: HttpUrl, currentPage: Int, kind: Int = Contract.KIND_GIF): ProviderResult {
+        val deadline = ThumbPrefetcher.pageDeadline()
         return try {
             val response = Downloader.get(httpUrl)
             if (!response.isSuccessful) {
@@ -142,34 +144,17 @@ class KlipyProvider(
 
                 val fileObj = itemObj.optJSONObject("file")
                 if (fileObj != null) {
-                    fun parseFormat(sizeObj: JSONObject?): Pair<String, Pair<Int, Int>>? {
-                        if (sizeObj == null) return null
-                        val formatObj = sizeObj.optJSONObject("gif") ?: sizeObj.optJSONObject("webp") ?: return null
-                        val url = formatObj.optString("url")
-                        if (url.isEmpty()) return null
-                        val w = formatObj.optInt("width", 200)
-                        val h = formatObj.optInt("height", 200)
-                        return Pair(url, Pair(w, h))
-                    }
+                    fun formatOf(size: String): JSONObject? = fileObj.optJSONObject(size)
+                        ?.let { it.optJSONObject("gif") ?: it.optJSONObject("webp") }
+                        ?.takeIf { it.optString("url").isNotEmpty() }
 
-                    val previewCandidate = parseFormat(fileObj.optJSONObject("sm"))
-                        ?: parseFormat(fileObj.optJSONObject("xs"))
-                        ?: parseFormat(fileObj.optJSONObject("md"))
-                        ?: parseFormat(fileObj.optJSONObject("hd"))
-
-                    val fullCandidate = parseFormat(fileObj.optJSONObject("hd"))
-                        ?: parseFormat(fileObj.optJSONObject("md"))
-                        ?: parseFormat(fileObj.optJSONObject("sm"))
-                        ?: parseFormat(fileObj.optJSONObject("xs"))
-
-                    if (previewCandidate != null) {
-                        previewUrl = previewCandidate.first
-                        width = previewCandidate.second.first
-                        height = previewCandidate.second.second
+                    val previewObj = formatOf("sm") ?: formatOf("xs") ?: formatOf("md") ?: formatOf("hd")
+                    if (previewObj != null) {
+                        previewUrl = previewObj.optString("url")
+                        width = previewObj.optInt("width", 200)
+                        height = previewObj.optInt("height", 200)
                     }
-                    if (fullCandidate != null) {
-                        fullUrl = fullCandidate.first
-                    }
+                    fullUrl = firstThatFits(formatOf("hd"), formatOf("md"), formatOf("sm"), formatOf("xs"))?.optString("url")
                 } else if (itemObj.optJSONObject("media_formats") != null) {
                     val mediaFormats = itemObj.getJSONObject("media_formats")
                     val previewObj = mediaFormats.optJSONObject("tinygif")
@@ -184,10 +169,9 @@ class KlipyProvider(
                             height = dims.getInt(1)
                         }
                     }
-                    val fullObj = mediaFormats.optJSONObject("gif")
-                        ?: mediaFormats.optJSONObject("mediumgif")
-                        ?: previewObj
-                    fullUrl = fullObj?.optString("url")
+                    fullUrl = firstThatFits(
+                        mediaFormats.optJSONObject("gif"), mediaFormats.optJSONObject("mediumgif"), previewObj
+                    )?.optString("url")
                 } else if (itemObj.optJSONObject("images") != null) {
                     val images = itemObj.getJSONObject("images")
                     val previewObj = images.optJSONObject("fixed_height_small")
@@ -200,10 +184,10 @@ class KlipyProvider(
                         width = previewObj.optInt("width", 200)
                         height = previewObj.optInt("height", 200)
                     }
-                    val fullObj = images.optJSONObject("original")
-                        ?: images.optJSONObject("downsized_medium")
-                        ?: previewObj
-                    fullUrl = fullObj?.optString("url")
+                    fullUrl = firstThatFits(
+                        images.optJSONObject("original"), images.optJSONObject("downsized_large"),
+                        images.optJSONObject("downsized_medium"), previewObj
+                    )?.optString("url")
                 }
 
                 if (!previewUrl.isNullOrEmpty() && !fullUrl.isNullOrEmpty()) {
@@ -214,7 +198,7 @@ class KlipyProvider(
             val finalItems = coroutineScope {
                 parsedItems.map { parsed ->
                     async {
-                        val contentUri = ThumbPrefetcher.prefetchAndRegister(registry, ID, parsed.previewUrl)
+                        val contentUri = ThumbPrefetcher.prefetchAndRegister(registry, ID, parsed.previewUrl, deadline)
                         if (contentUri != null) {
                             GifItem(
                                 id = parsed.id,
@@ -232,7 +216,13 @@ class KlipyProvider(
                 }.awaitAll().filterNotNull()
             }
 
+            // too slow, or nothing to show at all; other later pages must not stop the scrolling
+            if (finalItems.isEmpty() && parsedItems.isNotEmpty() && (currentPage == 1 || ThumbPrefetcher.isOver(deadline))) {
+                return ProviderResult.Error(Contract.ERR_NETWORK, "Network error")
+            }
             ProviderResult.Success(finalItems, nextOffset)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ProviderResult.Error(Contract.ERR_NETWORK, e.message ?: "Network error")
         }
