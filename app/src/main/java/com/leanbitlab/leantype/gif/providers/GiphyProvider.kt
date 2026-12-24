@@ -6,6 +6,7 @@ import com.leanbitlab.leantype.gif.ProviderInfo
 import com.leanbitlab.leantype.gif.net.Downloader
 import com.leanbitlab.leantype.gif.storage.CredentialStore
 import com.leanbitlab.leantype.gif.storage.ThumbRegistry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -93,6 +94,7 @@ class GiphyProvider(
     }
 
     private suspend fun executeRequest(httpUrl: okhttp3.HttpUrl, currentOffset: Int, kind: Int = Contract.KIND_GIF): ProviderResult {
+        val deadline = ThumbPrefetcher.pageDeadline()
         return try {
             val response = Downloader.get(httpUrl)
             if (!response.isSuccessful) {
@@ -132,10 +134,10 @@ class GiphyProvider(
                 val w = previewObj.optInt("width", 200)
                 val h = previewObj.optInt("height", 200)
 
-                // Full media: original or downsized_medium
-                val fullObj = images.optJSONObject("original")
-                    ?: images.optJSONObject("downsized_medium")
-                    ?: previewObj
+                val fullObj = firstThatFits(
+                    images.optJSONObject("original"), images.optJSONObject("downsized_large"),
+                    images.optJSONObject("downsized_medium"), previewObj
+                ) ?: continue
                 val fullUrl = fullObj.optString("url")
 
                 if (previewUrl.isNotEmpty() && fullUrl.isNotEmpty()) {
@@ -146,7 +148,7 @@ class GiphyProvider(
             val finalItems = coroutineScope {
                 parsedItems.map { parsed ->
                     async {
-                        val contentUri = ThumbPrefetcher.prefetchAndRegister(registry, ID, parsed.previewUrl)
+                        val contentUri = ThumbPrefetcher.prefetchAndRegister(registry, ID, parsed.previewUrl, deadline)
                         if (contentUri != null) {
                             GifItem(
                                 id = parsed.id,
@@ -166,7 +168,13 @@ class GiphyProvider(
                 }.awaitAll().filterNotNull()
             }
 
+            // too slow, or nothing to show at all; other later pages must not stop the scrolling
+            if (finalItems.isEmpty() && parsedItems.isNotEmpty() && (currentOffset == 0 || ThumbPrefetcher.isOver(deadline))) {
+                return ProviderResult.Error(Contract.ERR_NETWORK, "Network error")
+            }
             ProviderResult.Success(finalItems, nextOffset)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ProviderResult.Error(Contract.ERR_NETWORK, e.message ?: "Network error")
         }

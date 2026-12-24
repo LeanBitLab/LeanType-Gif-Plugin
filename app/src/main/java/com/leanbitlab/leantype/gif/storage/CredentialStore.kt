@@ -2,6 +2,7 @@ package com.leanbitlab.leantype.gif.storage
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
@@ -10,10 +11,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.security.KeyStore
+import java.security.KeyStoreException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -32,6 +36,7 @@ class CredentialStore(private val context: Context) {
     private val file = File(context.noBackupFilesDir, "credentials.enc")
     private val lock = Any()
     private val memoryCache = mutableMapOf<String, String>()
+    private var loaded = false // guarded by lock
     private val warmDeferred = CompletableDeferred<Boolean>()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -61,75 +66,63 @@ class CredentialStore(private val context: Context) {
         return generator.generateKey()
     }
 
-    private fun resetStorage(ks: KeyStore?) {
+    private fun resetStorage() {
         try {
             file.delete()
-            ks?.deleteEntry(KEY_ALIAS)
-            synchronized(lock) {
-                memoryCache.clear()
-            }
-            Log.w(TAG, "Credential storage reset due to corruption or tag mismatch")
+            memoryCache.clear()
+            KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }.deleteEntry(KEY_ALIAS)
+            Log.w(TAG, "Credential storage reset")
         } catch (e: Exception) {
             Log.e(TAG, "Error resetting storage", e)
         }
     }
 
     private fun warmUp() {
-        val ks = try {
-            KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to load KeyStore", e)
-            warmDeferred.complete(false)
-            return
-        }
-
-        if (!file.exists() || file.length() < MAGIC.size + IV_LENGTH) {
-            warmDeferred.complete(true)
-            return
-        }
-
         try {
-            val bytes = file.readBytes()
-            if (bytes.size < MAGIC.size + IV_LENGTH) {
-                resetStorage(ks)
-                warmDeferred.complete(true)
-                return
-            }
-            for (i in MAGIC.indices) {
-                if (bytes[i] != MAGIC[i]) {
-                    resetStorage(ks)
-                    warmDeferred.complete(true)
-                    return
-                }
-            }
-
-            val iv = bytes.copyOfRange(MAGIC.size, MAGIC.size + IV_LENGTH)
-            val ciphertext = bytes.copyOfRange(MAGIC.size + IV_LENGTH, bytes.size)
-
-            val key = getOrCreateKey()
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH, iv))
-            val decrypted = cipher.doFinal(ciphertext)
-            val json = JSONObject(String(decrypted, Charsets.UTF_8))
-
-            synchronized(lock) {
-                memoryCache.clear()
-                val keys = json.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    memoryCache[k] = json.getString(k)
-                }
-            }
-            warmDeferred.complete(true)
-        } catch (e: Exception) {
-            Log.e(TAG, "Decryption error on warm up: ${e.message}")
-            resetStorage(ks)
+            synchronized(lock) { loadIfNeeded() }
+        } finally {
             warmDeferred.complete(true)
         }
     }
 
+    /** Call with [lock] held. False if the saved keys can't be read now, the next call tries again. */
+    private fun loadIfNeeded(): Boolean {
+        if (!loaded) loaded = load()
+        return loaded
+    }
+
+    /** Only deletes a file that can never be read again: the Keystore also fails for a moment, e.g. after an update. */
+    private fun load(): Boolean {
+        if (!file.exists() || file.length() < MAGIC.size + IV_LENGTH) return true
+        try {
+            val bytes = file.readBytes()
+            if (!bytes.copyOf(MAGIC.size).contentEquals(MAGIC)) {
+                resetStorage()
+                return true
+            }
+            val iv = bytes.copyOfRange(MAGIC.size, MAGIC.size + IV_LENGTH)
+            val ciphertext = bytes.copyOfRange(MAGIC.size + IV_LENGTH, bytes.size)
+
+            // a new key could not read the file, so none is created here
+            val key = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }.getKey(KEY_ALIAS, null) as? SecretKey
+                ?: throw KeyStoreException("Key not available")
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH, iv))
+            val json = JSONObject(String(cipher.doFinal(ciphertext), Charsets.UTF_8))
+            memoryCache.clear()
+            for (k in json.keys()) memoryCache[k] = json.getString(k)
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read credentials", e)
+            val broken = e is AEADBadTagException || e is KeyPermanentlyInvalidatedException || e is JSONException
+            if (broken) resetStorage()
+            return broken
+        }
+    }
+
     suspend fun awaitWarm(timeoutMs: Long = 2000L): Boolean {
-        return withTimeoutOrNull(timeoutMs) { warmDeferred.await() } ?: false
+        withTimeoutOrNull(timeoutMs) { warmDeferred.await() } ?: return false
+        return synchronized(lock) { loadIfNeeded() }
     }
 
     fun get(providerId: String, field: String): String? {
@@ -146,10 +139,17 @@ class CredentialStore(private val context: Context) {
 
     fun set(providerId: String, field: String, value: String): Boolean {
         synchronized(lock) {
+            val readable = loadIfNeeded()
             val updated = HashMap(memoryCache)
             updated["$providerId:$field"] = value
-            val ok = persist(updated)
+            var ok = persist(updated)
+            if (!ok && !readable) {
+                // neither reading nor writing works with the old key: start over, or no key could ever be saved again
+                resetStorage()
+                ok = persist(updated)
+            }
             if (ok) {
+                loaded = true
                 memoryCache["$providerId:$field"] = value
             }
             return ok
@@ -158,6 +158,10 @@ class CredentialStore(private val context: Context) {
 
     fun clear(providerId: String): Boolean {
         synchronized(lock) {
+            if (!loadIfNeeded()) {
+                resetStorage()
+                return loadIfNeeded()
+            }
             val updated = HashMap(memoryCache)
             val toRemove = updated.keys.filter { it.startsWith("$providerId:") }
             toRemove.forEach { updated.remove(it) }

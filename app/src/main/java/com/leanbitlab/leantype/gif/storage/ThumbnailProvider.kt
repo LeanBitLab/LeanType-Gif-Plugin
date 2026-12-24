@@ -5,7 +5,11 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.leanbitlab.leantype.gif.net.Downloader
+import com.leanbitlab.leantype.gif.net.UrlFilter
+import com.leanbitlab.leantype.gif.providers.ThumbPrefetcher
 import com.leanbitlab.leantype.gif.security.CallerCheck
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -54,6 +58,10 @@ class ThumbnailProvider : ContentProvider() {
                 val srcFile = File(registeredUrl.removePrefix("file://"))
                 if (srcFile.exists() && srcFile.length() >= 32) {
                     runCatching { srcFile.copyTo(file, overwrite = true) }
+                }
+            } else if (registeredUrl != null) {
+                UrlFilter.validateUrl(registeredUrl)?.let { url ->
+                    runBlocking { Downloader.downloadToFile(url, file, ThumbPrefetcher.MAX_THUMB_BYTES, ThumbPrefetcher.THUMB_TIMEOUT_MS) }
                 }
             }
         }

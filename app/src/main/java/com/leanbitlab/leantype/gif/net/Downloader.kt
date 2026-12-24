@@ -58,9 +58,11 @@ object Downloader {
         })
     }
 
-    suspend fun downloadToFile(httpUrl: HttpUrl, destination: File, maxBytes: Long): Boolean = withContext(Dispatchers.IO) {
+    /** [timeoutMs] limits the whole download, 0 keeps the limit of the client. */
+    suspend fun downloadToFile(httpUrl: HttpUrl, destination: File, maxBytes: Long, timeoutMs: Long = 0): Boolean = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(httpUrl).build()
         val call = client.newCall(request)
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
         val parent = destination.parentFile ?: return@withContext false
         if (!parent.exists()) parent.mkdirs()
         val tempFile = File.createTempFile("dl_", ".tmp", parent)

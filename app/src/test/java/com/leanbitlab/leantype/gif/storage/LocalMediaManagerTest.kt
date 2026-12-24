@@ -319,4 +319,53 @@ class LocalMediaManagerTest {
         assertEquals(listOf("animals", "Funny Cats"), stickerPacks())
         assertEquals(2, LocalMediaManager.getPackItems(ctx, "${Contract.KIND_STICKER}:animals")?.size)
     }
+
+    @Test
+    fun testUnusablePackNameKeepsThePack() {
+        val ctx = testContext(tempFolder.newFolder("unusable_pack_root"))
+        val file = File(LocalMediaManager.getMediaDir(ctx), "sticker_Cats@a_1_0.webp").also { it.writeBytes(ByteArray(64) { 1 }) }
+        // the heart leaves an invisible variation selector behind
+        for (name in listOf("@!", "\u2764\uFE0F")) {
+            assertEquals(null, LocalMediaManager.setPack(file, name))
+            assertTrue(file.exists())
+        }
+        // a blank name still takes the file out of its pack
+        assertEquals(null, LocalMediaManager.getPackName(LocalMediaManager.setPack(file, " ")!!))
+    }
+
+    @Test
+    fun testRenameKeepsTheOrderOfAnotherKindsPack() {
+        val ctx = testContext(tempFolder.newFolder("shared_order_root"))
+        val mediaDir = LocalMediaManager.getMediaDir(ctx)
+        for (name in listOf("sticker_b@x_1_0.webp", "sticker_a@x_1_1.webp", "meme_b@x_1_2.gif", "meme_a@x_1_3.gif")) {
+            File(mediaDir, name).writeBytes(ByteArray(64) { 1 })
+        }
+        LocalMediaManager.markDirty()
+        fun packs(kind: Int) = LocalMediaManager.getPacks(ctx).filter { it.kind == kind }.mapNotNull { it.attribution }
+        assertTrue(LocalMediaManager.movePack(ctx, packs(Contract.KIND_STICKER), "b", -1))
+        assertEquals(listOf("b", "a"), packs(Contract.KIND_MEME))
+
+        assertEquals(1 to "z", LocalMediaManager.renamePack(ctx, Contract.KIND_STICKER, "b", "z"))
+        assertEquals(listOf("z", "a"), packs(Contract.KIND_STICKER))
+        assertEquals(listOf("b", "a"), packs(Contract.KIND_MEME))
+    }
+
+    @Test
+    fun testGifIsOnlyMatchedAsAWord() {
+        for (name in listOf("gif/cat", "my_gifs/cat", "gif1")) assertTrue(name, LocalMediaManager.GIF_WORD_REGEX.containsMatchIn(name))
+        for (name in listOf("gift", "gifted/cat")) assertTrue(name, !LocalMediaManager.GIF_WORD_REGEX.containsMatchIn(name))
+    }
+
+    @Test
+    fun testOldTempFilesAreRemoved() {
+        val ctx = testContext(tempFolder.newFolder("temp_root"))
+        val mediaDir = LocalMediaManager.getMediaDir(ctx)
+        val old = File(mediaDir, "temp_1_1").also { it.writeBytes(ByteArray(64)) }
+        val running = File(mediaDir, "temp_2_2").also { it.writeBytes(ByteArray(64)) }
+        old.setLastModified(System.currentTimeMillis() - 2 * 60 * 60 * 1000L)
+        LocalMediaManager.markDirty()
+        assertEquals(0, LocalMediaManager.getItems(ctx).size)
+        assertTrue(!old.exists())
+        assertTrue(running.exists())
+    }
 }

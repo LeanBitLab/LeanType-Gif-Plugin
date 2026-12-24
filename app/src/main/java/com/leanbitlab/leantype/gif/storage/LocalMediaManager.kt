@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -26,6 +28,8 @@ object LocalMediaManager {
     private const val MAX_NAME_PART_BYTES = 100
     private val SUPPORTED_EXTENSIONS = setOf("gif", "webp", "png", "jpg", "jpeg")
     private val KIND_PREFIXES = listOf("meme_", "emoji_", "sticker_", "gif_")
+    internal val GIF_WORD_REGEX = Regex("(?<!\\p{L})gifs?(?!\\p{L})")
+    private const val STALE_TEMP_MS = 60 * 60 * 1000L
     private const val MAX_PACK_LENGTH = 40
     private const val MAX_TITLE_LENGTH = 60
     private const val ALIAS_FILE_NAME = "local_media_aliases.txt"
@@ -122,7 +126,11 @@ object LocalMediaManager {
             for (f in rawFiles) {
                 if (!f.isFile) continue
                 val fileName = f.name
-                if (fileName.startsWith("temp_")) continue
+                if (fileName.startsWith("temp_")) {
+                    // left by an import that was killed; a running one is younger
+                    if (f.lastModified() < System.currentTimeMillis() - STALE_TEMP_MS) f.delete()
+                    continue
+                }
                 val len = f.length()
                 totalBytes += len
                 val ext = f.extension.lowercase()
@@ -229,7 +237,12 @@ object LocalMediaManager {
         val moved = files.count { setPack(it, newName) != null }
         if (moved > 0) {
             val order = getPackOrder(context)
-            val renamed = order.map { if (it == oldName) displayName else it }
+            // the order is shared by all kinds, another kind can still have a pack of the old name
+            val oldInUse = getItems(context).any { packOf(it) == oldName }
+            val renamed = order.flatMap {
+                if (it != oldName) listOf(it)
+                else listOfNotNull(oldName.takeIf { oldInUse }, displayName.takeIf { it !in order })
+            }
             if (renamed != order) writePackOrder(context, renamed)
         }
         return moved to displayName
@@ -418,9 +431,12 @@ object LocalMediaManager {
         return newFile
     }
 
-    /** Moves a file into the given pack, or out of any pack when [packName] is blank. */
-    fun setPack(file: File, packName: String?): File? =
-        renameStored(file, packFileNamePart(packName), parseStoredName(file).title)
+    /** Moves a file into the given pack, or out of any pack when [packName] is blank. Null when the name is unusable. */
+    fun setPack(file: File, packName: String?): File? {
+        val part = packFileNamePart(packName)
+        if (part.isEmpty() && !packName.isNullOrBlank()) return null
+        return renameStored(file, part, parseStoredName(file).title)
+    }
 
     /** Changes the title, keeping kind, pack and the unique stamp. Null when the new title is unusable. */
     fun renameTitle(file: File, newTitle: String): File? {
@@ -466,7 +482,8 @@ object LocalMediaManager {
     /** File name part for an imported pack, "" when there is no usable pack name. */
     private fun packFileNamePart(packName: String?): String {
         val safe = safeNamePart(packName.orEmpty(), MAX_PACK_LENGTH)
-        return if (safe.isEmpty()) "" else "$safe$PACK_DELIMITER"
+        // an emoji can leave only an invisible mark
+        return if (safe.none { it.isLetterOrDigit() || it.isSurrogate() }) "" else "$safe$PACK_DELIMITER"
     }
 
     fun detectKind(file: File): Int {
@@ -515,6 +532,27 @@ object LocalMediaManager {
         }
     }
 
+    /** Turns the pixels the way the photo was taken, as the converted file has no orientation tag. */
+    private fun upright(bitmap: Bitmap, source: File): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(source.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.setRotate(90f); matrix.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.setRotate(-90f); matrix.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            else -> return bitmap
+        }
+        val turned = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (turned !== bitmap) bitmap.recycle()
+        return turned
+    }
+
     fun convertToWebpSticker(inputFile: File, outputFile: File): Boolean {
         return try {
             val options = BitmapFactory.Options().apply {
@@ -535,7 +573,8 @@ object LocalMediaManager {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val bitmap = BitmapFactory.decodeFile(inputFile.absolutePath, decodeOptions) ?: return false
+            val decoded = BitmapFactory.decodeFile(inputFile.absolutePath, decodeOptions) ?: return false
+            val bitmap = upright(decoded, inputFile)
 
             val currMax = maxOf(bitmap.width, bitmap.height)
             val scale = 512f / currMax
@@ -590,6 +629,21 @@ object LocalMediaManager {
         }
     }
 
+    /** Moves [tempFile] into [dir] as [baseName], still images as 512x512 WebP stickers. False if it is not usable. */
+    private fun store(tempFile: File, dir: File, baseName: String, ext: String): Boolean {
+        if (tempFile.length() < 32) return false
+        val isStill = ext != "gif" && !(ext == "webp" && isAnimatedWebp(tempFile))
+        var target = File(dir, "$baseName.webp")
+        if (!isStill || !convertToWebpSticker(tempFile, target)) {
+            target.delete()
+            target = File(dir, "$baseName.$ext")
+            tempFile.renameTo(target)
+        }
+        if (target.length() > 32) return true
+        target.delete()
+        return false
+    }
+
     fun importFiles(context: Context, uris: List<Uri>, targetKind: Int? = null, packName: String? = null): Int {
         val dir = getMediaDir(context)
         var count = 0
@@ -597,16 +651,26 @@ object LocalMediaManager {
         val contentResolver = context.contentResolver
         try {
             for (uri in uris) {
+                val tempFile = File(dir, "temp_${nextStamp()}")
                 runCatching {
                     val mime = contentResolver.getType(uri) ?: ""
                     val displayName = queryDisplayName(context, uri)
-                    val ext = when {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    val namedExt = when {
                         mime.contains("gif") -> "gif"
                         mime.contains("webp") -> "webp"
                         mime.contains("png") -> "png"
                         mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
-                        else -> displayName.substringAfterLast('.', "gif")
+                        else -> displayName.substringAfterLast('.', "")
                     }.lowercase()
+                    // without a usable name the content decides, other types could not be shown
+                    val ext = namedExt.takeIf { it in SUPPORTED_EXTENSIONS }
+                        ?: FetchCache.sniffMime(tempFile)?.substringAfterLast('/')
+                        ?: return@runCatching
                     val rawName = displayName.substringBeforeLast('.')
                     val safeBase = packPart + capUtf8(rawName.replace(SAFE_NAME_REGEX, "_")).ifEmpty { "media" }
                     val kindPrefix = when (targetKind) {
@@ -622,54 +686,9 @@ object LocalMediaManager {
                         }
                     }
 
-                    val tempFile = File(dir, "temp_${nextStamp()}.$ext")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    if (!tempFile.exists() || tempFile.length() < 32) {
-                        tempFile.delete()
-                        return@runCatching
-                    }
-
-                    val stamp = nextStamp()
-                    // If JPEG or PNG: convert to 512x512 WebP sticker format
-                    val targetFile = if (ext in listOf("jpg", "jpeg", "png")) {
-                        val webpFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.webp")
-                        if (convertToWebpSticker(tempFile, webpFile)) {
-                            tempFile.delete()
-                            webpFile
-                        } else {
-                            // Fallback to original
-                            val origFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.$ext")
-                            tempFile.renameTo(origFile)
-                            origFile
-                        }
-                    } else if (ext == "webp") {
-                        val webpFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.webp")
-                        if (isAnimatedWebp(tempFile)) {
-                            tempFile.renameTo(webpFile)
-                            webpFile
-                        } else {
-                            // Static WebP: scale down if > 512px
-                            if (convertToWebpSticker(tempFile, webpFile)) {
-                                tempFile.delete()
-                                webpFile
-                            } else {
-                                tempFile.renameTo(webpFile)
-                                webpFile
-                            }
-                        }
-                    } else {
-                        // GIF or others
-                        val finalFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.$ext")
-                        tempFile.renameTo(finalFile)
-                        finalFile
-                    }
-
-                    if (targetFile.exists() && targetFile.length() > 32) count++ else targetFile.delete()
+                    if (store(tempFile, dir, "${kindPrefix}_${safeBase}_${nextStamp()}", ext)) count++
                 }
+                tempFile.delete()
             }
         } finally {
             if (count > 0) markDirty()
@@ -698,46 +717,16 @@ object LocalMediaManager {
                                     entryLower.contains("meme") -> "meme"
                                     entryLower.contains("emoji") -> "emoji"
                                     entryLower.contains("sticker") -> "sticker"
-                                    entryLower.contains("gif") || ext == "gif" -> "gif"
+                                    ext == "gif" || GIF_WORD_REGEX.containsMatchIn(entryLower.substringBeforeLast('.')) -> "gif"
                                     else -> "sticker"
                                 }
-                                val tempFile = File(dir, "temp_${nextStamp()}.$ext")
-                                FileOutputStream(tempFile).use { fos ->
-                                    zis.copyTo(fos)
-                                }
-                                if (tempFile.exists() && tempFile.length() > 32) {
-                                    val stamp = nextStamp()
-                                    val targetFile = if (ext in listOf("jpg", "jpeg", "png")) {
-                                        val webpFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.webp")
-                                        if (convertToWebpSticker(tempFile, webpFile)) {
-                                            tempFile.delete()
-                                            webpFile
-                                        } else {
-                                            val origFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.$ext")
-                                            tempFile.renameTo(origFile)
-                                            origFile
-                                        }
-                                    } else if (ext == "webp") {
-                                        val webpFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.webp")
-                                        if (isAnimatedWebp(tempFile)) {
-                                            tempFile.renameTo(webpFile)
-                                            webpFile
-                                        } else {
-                                            if (convertToWebpSticker(tempFile, webpFile)) {
-                                                tempFile.delete()
-                                                webpFile
-                                            } else {
-                                                tempFile.renameTo(webpFile)
-                                                webpFile
-                                            }
-                                        }
-                                    } else {
-                                        val finalFile = File(dir, "${kindPrefix}_${safeBase}_${stamp}.$ext")
-                                        tempFile.renameTo(finalFile)
-                                        finalFile
+                                val tempFile = File(dir, "temp_${nextStamp()}")
+                                try {
+                                    FileOutputStream(tempFile).use { fos ->
+                                        zis.copyTo(fos)
                                     }
-                                    if (targetFile.exists() && targetFile.length() > 32) count++ else targetFile.delete()
-                                } else {
+                                    if (store(tempFile, dir, "${kindPrefix}_${safeBase}_${nextStamp()}", ext)) count++
+                                } finally {
                                     tempFile.delete()
                                 }
                             }
