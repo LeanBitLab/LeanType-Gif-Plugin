@@ -72,6 +72,7 @@ jobs:
         with:
           files: app/build/outputs/apk/release/gif_plugin.apk
           name: GIF Plugin ${{ github.ref_name }}
+          body_path: docs/releasenote/release_notes_${{ github.ref_name }}.md
           draft: false
           prerelease: false
         env:
