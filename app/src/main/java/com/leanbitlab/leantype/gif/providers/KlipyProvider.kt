@@ -23,6 +23,14 @@ class KlipyProvider(
         const val ID = "klipy"
         private const val BASE_URL = "https://api.klipy.com/api/v1"
         private const val DEFAULT_LIMIT = 24
+
+        /** Klipy answers an invalid key with 404 and names the key in the message, other missing pages are also 404 */
+        internal fun httpError(code: Int, body: String): ProviderResult.Error = when {
+            code == 429 -> ProviderResult.Error(Contract.ERR_RATE_LIMITED, "Rate limited")
+            code == 401 || code == 403 || (code == 404 && body.contains("API key", ignoreCase = true)) ->
+                ProviderResult.Error(Contract.ERR_NOT_CONFIGURED, "Invalid API key")
+            else -> ProviderResult.Error(Contract.ERR_NETWORK, "HTTP $code")
+        }
     }
 
     override val info: ProviderInfo
@@ -82,11 +90,7 @@ class KlipyProvider(
         return try {
             val response = Downloader.get(httpUrl)
             if (!response.isSuccessful) {
-                return when (response.code) {
-                    429 -> ProviderResult.Error(Contract.ERR_RATE_LIMITED, "Rate limited")
-                    401, 403 -> ProviderResult.Error(Contract.ERR_NOT_CONFIGURED, "Invalid API key")
-                    else -> ProviderResult.Error(Contract.ERR_NETWORK, "HTTP ${response.code}")
-                }
+                return httpError(response.code, response.body?.string().orEmpty())
             }
             val bodyString = response.body?.string() ?: return ProviderResult.Error(Contract.ERR_NETWORK, "Empty response")
             val json = JSONObject(bodyString)
